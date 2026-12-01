@@ -135,7 +135,7 @@ func (i *imAppImpl) handlePrivateMessage(ctx context.Context, msg *dto.Message) 
 		return nil
 	}
 	isFriend, err := i.friendDomain.IsFriend(ctx, request.GetCurrentUser(ctx), pMsg.ReceiverId)
-	if err != nil || isFriend {
+	if err != nil || !isFriend {
 		return err
 	}
 

@@ -83,6 +83,8 @@ func (s *Server) Delete(key uint) {
 
 func (s *Server) UpdateLastActive(userId uint) {
 	shard := s.getShard(userId)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
 	if client := shard.clients[userId]; client != nil {
 		client.LastActive = time.Now().Unix()
 	}
@@ -119,30 +121,28 @@ func (s *Server) SendMessage(userId uint, msg []byte) error {
 
 func (s *Server) clear() {
 	ticker := time.NewTicker(s.clearTicker)
-	for {
-		select {
-		case <-ticker.C:
-			gap := time.Now().Add(-s.maxGap).Unix()
-			for _, shard := range s.clientShards {
-				var toDelete []uint
-				shard.mu.RLock()
-				for _, client := range shard.clients {
-					if client.LastActive < gap {
-						toDelete = append(toDelete, client.UserId)
-					}
-				}
-				shard.mu.RUnlock()
+	defer ticker.Stop()
+	for range ticker.C {
+		s.clearExpired(time.Now().Add(-s.maxGap).Unix())
+	}
+}
 
-				if len(toDelete) > 0 {
-					shard.mu.Lock()
-					for _, userId := range toDelete {
-						if client := shard.clients[userId]; client != nil {
-							client.Conn.Close()
-							delete(shard.clients, userId)
-						}
-					}
-					shard.mu.Unlock()
-				}
+func (s *Server) clearExpired(gap int64) {
+	for _, shard := range s.clientShards {
+		var expired []*Client
+		shard.mu.Lock()
+		for userId, client := range shard.clients {
+			if client.LastActive < gap {
+				delete(shard.clients, userId)
+				expired = append(expired, client)
+			}
+		}
+		shard.mu.Unlock()
+
+		// 在分片锁外关闭已移除的连接，避免影响同一用户随后建立的新连接。
+		for _, client := range expired {
+			if client.Conn != nil {
+				client.Conn.Close()
 			}
 		}
 	}
