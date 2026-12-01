@@ -223,6 +223,10 @@ func (g *groupServerImpl) ExitGroup(c *gin.Context) {
 	}
 	err := g.group.ExitGroup(c, input.GroupId)
 	if err != nil {
+		if errors.Is(err, consts.ErrNoPermission) {
+			response.Fail(c, response.CodeNoPermission)
+			return
+		}
 		response.Fail(c, response.CodeServerBusy)
 		return
 	}

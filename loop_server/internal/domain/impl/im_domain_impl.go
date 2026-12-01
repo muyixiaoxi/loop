@@ -3,9 +3,8 @@ package impl
 import (
 	"context"
 	"encoding/json"
-	"fmt"
+	"errors"
 	redis2 "github.com/go-redis/redis/v8"
-	"github.com/gorilla/websocket"
 	"log/slog"
 	"loop_server/infra/consts"
 	"loop_server/infra/redis"
@@ -77,12 +76,10 @@ func (i *imDomainImpl) HandleOfflinePrivateMessage(ctx context.Context, pMsg *dt
 		return err
 	}
 
-	vars.Redis.ZAdd(ctx, redis.GetUserChatKey(pMsg.ReceiverId), &redis2.Z{
+	return vars.Redis.ZAdd(ctx, redis.GetUserChatKey(pMsg.ReceiverId), &redis2.Z{
 		Score:  float64(pMsg.SendTime),
 		Member: msgByte,
-	})
-
-	return nil
+	}).Err()
 }
 
 func (i *imDomainImpl) HandleAck(ctx context.Context, ack *dto.Ack) error {
@@ -96,45 +93,49 @@ func (i *imDomainImpl) groupAck(ctx context.Context, ack *dto.Ack) error {
 	listKey := redis.GetGroupAckListKey(ack.SenderId, ack.ReceiverId)
 	hashKey := redis.GetGroupAckStatusKey(ack.SenderId, ack.ReceiverId)
 
-	// Lua脚本实现原子操作
-	script := `
-        -- 设置ACK状态
-        redis.call('HSET', KEYS[2], ARGV[1], 'acknowledged')
-        
-        local lastAckSeqId = nil
-        
-        -- 检查并移除已确认的队头消息
-        while true do
-            local seqId = redis.call('LINDEX', KEYS[1], 0)
-            if not seqId then
-                break
-            end
-            
-            local status = redis.call('HGET', KEYS[2], seqId)
-            if status == 'acknowledged' then
-                redis.call('LPOP', KEYS[1])
-                redis.call('HDEL', KEYS[2], seqId)
-                lastAckSeqId = seqId
-            else
-                break
-            end
+	// 先标记并读取连续确认前缀，数据库持久化成功前不移除队列。
+	prefix, err := vars.Redis.Eval(ctx, `
+        if redis.call('HEXISTS', KEYS[2], ARGV[1]) == 1 then
+            redis.call('HSET', KEYS[2], ARGV[1], 'acknowledged')
         end
-        
-        return lastAckSeqId or ""
-    `
-
-	// 执行Lua脚本
-	result, err := vars.Redis.Eval(ctx, script, []string{listKey, hashKey}, ack.SeqId).Result()
+        local prefix = {}
+        for _, seq in ipairs(redis.call('LRANGE', KEYS[1], 0, -1)) do
+            if redis.call('HGET', KEYS[2], seq) ~= 'acknowledged' then
+                break
+            end
+            table.insert(prefix, seq)
+        end
+        return prefix
+    `, []string{listKey, hashKey}, ack.SeqId).StringSlice()
 	if err != nil {
 		return err
 	}
-
-	// 如果有最后确认的seqId，更新数据库
-	if lastAckSeqId, ok := result.(string); ok && lastAckSeqId != "" {
-		return i.imRepo.UpdateGroupMessageLastSeqId(ctx, ack.ReceiverId, ack.SenderId, lastAckSeqId)
+	if len(prefix) == 0 {
+		return nil
 	}
-
-	return nil
+	if err := i.imRepo.UpdateGroupMessageLastSeqId(ctx, ack.ReceiverId, ack.SenderId, prefix[len(prefix)-1]); err != nil {
+		return err
+	}
+	arguments := make([]interface{}, len(prefix))
+	for index, seq := range prefix {
+		arguments[index] = seq
+	}
+	// 只清理本轮已持久化的前缀，兼容历史队列中重复的消息 ID。
+	return vars.Redis.Eval(ctx, `
+        local removed = {}
+        for _, seq in ipairs(ARGV) do
+            if redis.call('LINDEX', KEYS[1], 0) ~= seq or
+               redis.call('HGET', KEYS[2], seq) ~= 'acknowledged' then
+                break
+            end
+            redis.call('LPOP', KEYS[1])
+            removed[seq] = true
+        end
+        for seq, _ in pairs(removed) do
+            redis.call('HDEL', KEYS[2], seq)
+        end
+        return 1
+    `, []string{listKey, hashKey}, arguments...).Err()
 }
 
 func (i *imDomainImpl) SendAck(ctx context.Context, ack *dto.Ack) error {
@@ -170,67 +171,78 @@ func (i *imDomainImpl) SendGroupMessage(ctx context.Context, pMsg *dto.GroupMess
 	if err != nil {
 		return err
 	}
+	var deliveryErr error
 	for _, userId := range userIds {
 		if userId == pMsg.SenderId {
 			continue
 		}
 		if vars.Ws.Get(userId) != nil {
-			i.sendGroupMessage(ctx, userId, pMsg.ReceiverId, pMsg.SeqId, msgByte, 3)
+			if err := i.sendGroupMessage(ctx, userId, pMsg.ReceiverId, pMsg.SeqId, msgByte, 3); err != nil {
+				deliveryErr = errors.Join(deliveryErr, err)
+			}
 		}
 	}
-	return nil
+	return deliveryErr
 }
 
-func (i *imDomainImpl) sendGroupMessage(ctx context.Context, userId uint, receiverId uint, seqId string, msgByte []byte, replay int) (err error) {
+func (i *imDomainImpl) sendGroupMessage(ctx context.Context, userId uint, receiverId uint, seqId string, msgByte []byte, replay int) error {
 	if replay < 0 {
 		return nil
 	}
-	defer func() {
-		if err != nil {
-			time.Sleep(time.Second * 1)
-			i.sendGroupMessage(ctx, userId, receiverId, seqId, msgByte, replay-1)
-		}
+	// 初次发送才原子入队；重传复用队列项，不重置已收到的 ACK。
+	added, err := vars.Redis.Eval(ctx, `
+        if redis.call('HEXISTS', KEYS[2], ARGV[1]) == 1 then
+            return 0
+        end
+        redis.call('RPUSH', KEYS[1], ARGV[1])
+        redis.call('HSET', KEYS[2], ARGV[1], 'pending')
+        redis.call('EXPIRE', KEYS[1], ARGV[2])
+        redis.call('EXPIRE', KEYS[2], ARGV[2])
+        return 1
+    `, []string{redis.GetGroupAckListKey(userId, receiverId), redis.GetGroupAckStatusKey(userId, receiverId)}, seqId, int(time.Hour/time.Second)).Int()
+	if err != nil {
+		return err
+	}
+	if added == 0 {
+		return nil
+	}
+	go func() {
+		// 后台发送不持有请求的 Gin context，重试次数及生命周期均有限。
+		deliveryCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		i.ackListener(deliveryCtx, userId, receiverId, seqId, msgByte, replay)
 	}()
-
-	// 将消息追加到列表尾部
-	err = vars.Redis.RPush(ctx, redis.GetGroupAckListKey(userId, receiverId), seqId).Err()
-	if err != nil {
-		fmt.Println(err)
-		slog.Error("internal/domain/impl/im_domain_impl.go SendGroupMessage redis rpush err:", err)
-		return err
-	}
-	// 自动过期
-	vars.Redis.ExpireAt(ctx, redis.GetGroupAckListKey(userId, receiverId), time.Now().Add(time.Hour))
-
-	err = vars.Redis.HSet(ctx, redis.GetGroupAckStatusKey(userId, receiverId), seqId, "pending").Err()
-	if err != nil {
-		fmt.Println(err)
-		slog.Error("internal/domain/impl/im_domain_impl.go SendGroupMessage redis hset err:", err)
-		return err
-	}
-	vars.Redis.ExpireAt(ctx, redis.GetGroupAckStatusKey(userId, receiverId), time.Now().Add(time.Hour))
-
-	err = vars.Ws.Get(userId).Conn.WriteMessage(websocket.TextMessage, msgByte)
-	if err != nil {
-		slog.Error("internal/domain/impl/im_domain_impl.go HandleOnlinePrivateMessage write message err:", err)
-		return err
-	}
-
-	go i.ackListener(ctx, userId, receiverId, seqId, msgByte, replay)
 	return nil
 }
 
 func (i *imDomainImpl) ackListener(ctx context.Context, userId uint, receiverId uint, seqId string, msgByte []byte, replay int) {
-	time.Sleep(time.Second * 1)
-	status, err := vars.Redis.HGet(ctx, redis.GetGroupAckStatusKey(userId, receiverId), seqId).Result()
-	if err == redis2.Nil {
-		return
-	}
-	if err != nil {
-		return
-	}
-	if status == consts.WsMessageAckStatePending {
-		i.sendGroupMessage(ctx, userId, receiverId, seqId, msgByte, replay-1)
+	for attempt := 0; attempt <= replay; attempt++ {
+		status, err := vars.Redis.HGet(ctx, redis.GetGroupAckStatusKey(userId, receiverId), seqId).Result()
+		if err != nil {
+			return
+		}
+		if status == "acknowledged" {
+			// ACK 已到但数据库上次失败时，重试游标持久化而不是重复发送。
+			err = i.groupAck(ctx, &dto.Ack{SenderId: userId, ReceiverId: receiverId, SeqId: seqId, IsGroup: true})
+			if err == nil {
+				return
+			}
+		} else if status == consts.WsMessageAckStatePending {
+			err = vars.Ws.SendMessage(userId, msgByte)
+		}
+		if attempt == replay {
+			if err != nil {
+				slog.Error("group delivery retries exhausted", "err", err, "seq_id", seqId)
+			}
+			return
+		}
+		timer := time.NewTimer(time.Second)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
 	}
 }
 
@@ -328,8 +340,54 @@ func (i *imDomainImpl) GetGroupMessageBySeqId(ctx context.Context, seqId string)
 
 func (i *imDomainImpl) HandleOfflineGroupMessage(ctx context.Context, acks []*dto.Ack) error {
 	for _, ack := range acks {
-		err := i.imRepo.UpdateGroupMessageLastSeqId(ctx, ack.ReceiverId, ack.SenderId, ack.SeqId)
+		message, err := i.imRepo.GetGroupMessageBySeqId(ctx, ack.SeqId)
 		if err != nil {
+			return err
+		}
+		if message.GroupId != ack.ReceiverId {
+			return consts.ErrNoPermission
+		}
+		err = i.imRepo.UpdateGroupMessageLastSeqId(ctx, ack.ReceiverId, ack.SenderId, ack.SeqId)
+		if err != nil {
+			return err
+		}
+		listKey := redis.GetGroupAckListKey(ack.SenderId, ack.ReceiverId)
+		hashKey := redis.GetGroupAckStatusKey(ack.SenderId, ack.ReceiverId)
+		pending, err := vars.Redis.LRange(ctx, listKey, 0, -1).Result()
+		if err != nil {
+			return err
+		}
+		confirmed, err := i.imRepo.GetGroupMessageSeqIdsThrough(ctx, ack.ReceiverId, pending, message.ID)
+		if err != nil {
+			return err
+		}
+		if len(confirmed) == 0 {
+			continue
+		}
+		arguments := make([]interface{}, len(confirmed))
+		for index, seq := range confirmed {
+			arguments[index] = seq
+		}
+		// 只移除数据库确认位置以内的队列项，保留并发到达的新消息和原 TTL。
+		if err := vars.Redis.Eval(ctx, `
+            local confirmed = {}
+            for _, seq in ipairs(ARGV) do
+                confirmed[seq] = true
+                redis.call('HDEL', KEYS[2], seq)
+            end
+            local ttl = redis.call('PTTL', KEYS[1])
+            local count = redis.call('LLEN', KEYS[1])
+            for index = 1, count do
+                local seq = redis.call('LPOP', KEYS[1])
+                if not confirmed[seq] then
+                    redis.call('RPUSH', KEYS[1], seq)
+                end
+            end
+            if ttl >= 0 and redis.call('EXISTS', KEYS[1]) == 1 then
+                redis.call('PEXPIRE', KEYS[1], ttl)
+            end
+            return 1
+        `, []string{listKey, hashKey}, arguments...).Err(); err != nil {
 			return err
 		}
 	}
