@@ -14,14 +14,16 @@ import (
 	"loop_server/internal/model/po"
 	"loop_server/pkg/request"
 	"strings"
+	"sync"
 )
 
 type imAppImpl struct {
-	sfuApp       application.SfuAPP
-	imDomain     domain.ImDomain
-	groupDomain  domain.GroupDomain
-	userDomain   domain.UserDomain
-	friendDomain domain.FriendDomain
+	sfuApp            application.SfuAPP
+	imDomain          domain.ImDomain
+	groupDomain       domain.GroupDomain
+	userDomain        domain.UserDomain
+	friendDomain      domain.FriendDomain
+	groupMessageLocks [16]sync.Mutex
 }
 
 func NewImAppImpl(sfuApp application.SfuAPP, imDomain domain.ImDomain, groupDomain domain.GroupDomain, userDomain domain.UserDomain, friendDomain domain.FriendDomain) *imAppImpl {
@@ -64,10 +66,20 @@ func (i *imAppImpl) handlerPrivateOffer(ctx context.Context, msg *dto.Message) e
 
 func (i *imAppImpl) handlerGroupMessage(ctx context.Context, msg *dto.Message) error {
 	gMsg := &dto.GroupMessage{}
-	json.Unmarshal(msg.Data, gMsg)
+	if err := json.Unmarshal(msg.Data, gMsg); err != nil {
+		return err
+	}
 	if gMsg.SeqId == "" || gMsg.ReceiverId == 0 {
 		return nil
 	}
+	gMsg.SenderId = request.GetCurrentUser(ctx)
+	if err := i.requireGroupMember(ctx, gMsg.ReceiverId, gMsg.SenderId); err != nil {
+		return err
+	}
+	// 同一实例按群串行完成落库和待确认入队，避免并发发送打乱游标顺序。
+	lock := &i.groupMessageLocks[gMsg.ReceiverId%uint(len(i.groupMessageLocks))]
+	lock.Lock()
+	defer lock.Unlock()
 
 	if err := i.imDomain.SaveGroupMessage(ctx, &po.GroupMessage{
 		GroupId:  gMsg.ReceiverId,
@@ -78,6 +90,13 @@ func (i *imAppImpl) handlerGroupMessage(ctx context.Context, msg *dto.Message) e
 		SendTime: gMsg.SendTime,
 	}); err != nil {
 		if strings.Contains(err.Error(), consts.Duplicate) {
+			existing, lookupErr := i.imDomain.GetGroupMessageBySeqId(ctx, gMsg.SeqId)
+			if lookupErr != nil {
+				return lookupErr
+			}
+			if existing.GroupId != gMsg.ReceiverId || existing.SenderId != gMsg.SenderId {
+				return consts.ErrNoPermission
+			}
 			return i.imDomain.SendAck(ctx, &dto.Ack{
 				SeqId:      gMsg.SeqId,
 				SenderId:   gMsg.ReceiverId,
@@ -88,7 +107,9 @@ func (i *imAppImpl) handlerGroupMessage(ctx context.Context, msg *dto.Message) e
 		return err
 	}
 	// 通知在线用户
-	go i.groupMessageInfoOnlineUser(ctx, gMsg)
+	if err := i.groupMessageInfoOnlineUser(ctx, gMsg); err != nil {
+		slog.Error("enqueue group delivery failed", "err", err, "seq_id", gMsg.SeqId)
+	}
 
 	return i.imDomain.SendAck(ctx, &dto.Ack{
 		SeqId:      gMsg.SeqId,
@@ -130,7 +151,10 @@ func (i *imAppImpl) handlePrivateMessage(ctx context.Context, msg *dto.Message) 
 		2. 不在线，存入消息队列
 	*/
 	pMsg := &dto.PrivateMessage{}
-	json.Unmarshal(msg.Data, pMsg)
+	if err := json.Unmarshal(msg.Data, pMsg); err != nil {
+		return err
+	}
+	pMsg.SenderId = request.GetCurrentUser(ctx)
 	if pMsg.SeqId == "" || pMsg.ReceiverId == 0 || pMsg.ReceiverId == request.GetCurrentUser(ctx) {
 		return nil
 	}
@@ -192,7 +216,24 @@ func (i *imAppImpl) handlerAck(ctx context.Context, msg *dto.Message) error {
 		slog.Error("imAppImpl.handlerAck ack unmarshal err:", err)
 		return err
 	}
+	ack.SenderId = request.GetCurrentUser(ctx)
+	if ack.IsGroup {
+		if err := i.requireGroupMember(ctx, ack.ReceiverId, ack.SenderId); err != nil {
+			return err
+		}
+	}
 	return i.imDomain.HandleAck(ctx, ack)
+}
+
+func (i *imAppImpl) requireGroupMember(ctx context.Context, groupId, userId uint) error {
+	ship, err := i.groupDomain.GetGroupShipByUserId(ctx, groupId, userId)
+	if err != nil {
+		return err
+	}
+	if ship == nil || ship.ID == 0 {
+		return consts.ErrNoPermission
+	}
+	return nil
 }
 
 func (i *imAppImpl) GetOfflineMessage(ctx context.Context, userId uint) ([]*dto.Message, error) {
@@ -321,11 +362,22 @@ func (i *imAppImpl) SubmitOfflineMessage(ctx context.Context, userId uint, seqId
 	used := make(map[string]bool, len(seqIdList))
 	groupAck := make([]*dto.Ack, 0)
 	for _, s := range seqIdList {
+		if s == nil || s.SeqId == "" {
+			continue
+		}
 		if !s.IsGroup {
 			used[s.SeqId] = true
 		} else {
-			groupAck = append(groupAck, s)
+			if err := i.requireGroupMember(ctx, s.ReceiverId, userId); err != nil {
+				return err
+			}
+			ack := *s
+			ack.SenderId = userId
+			groupAck = append(groupAck, &ack)
 		}
+	}
+	if len(used) == 0 {
+		return i.imDomain.HandleOfflineGroupMessage(ctx, groupAck)
 	}
 
 	messages, err := i.imDomain.GetOfflinePrivateMessage(ctx, userId)
@@ -335,12 +387,17 @@ func (i *imAppImpl) SubmitOfflineMessage(ctx context.Context, userId uint, seqId
 
 	deleteMessageList := make([]*dto.Message, 0, len(seqIdList))
 	for _, message := range messages {
+		if message.Cmd != consts.WsMessageCmdPrivateMessage {
+			continue
+		}
 		data := &dto.PrivateMessage{}
 		if err := json.Unmarshal(message.Data, data); err != nil {
 			return err
 		}
 
-		deleteMessageList = append(deleteMessageList, message)
+		if used[data.SeqId] && data.ReceiverId == userId {
+			deleteMessageList = append(deleteMessageList, message)
+		}
 	}
 	err = i.imDomain.DeleteOfflinePrivateMessage(ctx, userId, deleteMessageList)
 	if err != nil {

@@ -100,6 +100,9 @@ func (s *Server) SendMessage(userId uint, msg []byte) error {
 	func() {
 		client.Mu.Lock()
 		defer client.Mu.Unlock()
+		if err = client.Conn.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			return
+		}
 		err = client.Conn.WriteMessage(websocket.TextMessage, msg)
 	}()
 
@@ -112,6 +115,9 @@ func (s *Server) SendMessage(userId uint, msg []byte) error {
 		func() {
 			client.Mu.Lock()
 			defer client.Mu.Unlock()
+			if err = client.Conn.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				return
+			}
 			err = client.Conn.WriteMessage(websocket.TextMessage, msg)
 		}()
 	}

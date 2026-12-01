@@ -237,14 +237,22 @@ func (g *groupAppImpl) GetGroupMemberListByLessRole(ctx context.Context, groupId
 }
 
 func (g *groupAppImpl) ExitGroup(ctx context.Context, groupId uint) error {
+	userId := request.GetCurrentUser(ctx)
 	group, err := g.group.GetGroupById(ctx, groupId)
 	if err != nil {
 		return err
 	}
-	if group.OwnerId != request.GetCurrentUser(ctx) {
-		return g.group.DeleteGroup(ctx, groupId)
+	if group.OwnerId == userId {
+		return consts.ErrNoPermission
 	}
-	return g.group.DeleteMember(ctx, groupId, []uint{request.GetCurrentUser(ctx)}, consts.GroupRoleOwner)
+	ship, err := g.group.GetGroupShipByUserId(ctx, groupId, userId)
+	if err != nil {
+		return err
+	}
+	if ship == nil || ship.ID == 0 || ship.Role == consts.GroupRoleOwner {
+		return consts.ErrNoPermission
+	}
+	return g.group.DeleteMember(ctx, groupId, []uint{userId}, consts.GroupRoleOwner)
 }
 
 func (g *groupAppImpl) TransferGroupOwner(ctx context.Context, groupId uint, userId uint) error {
